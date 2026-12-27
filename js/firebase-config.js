@@ -7,7 +7,7 @@ export const APP_CONFIG = {
   appName: "منصة علوم دمياط",
   appShortName: "Science DU",
   oneSignalAppId: "335cd8b5-7ebc-4946-9a30-2c5d737d7d77",
-  storageWorkerUrl: "https://science-du-files.abdo-eid197lk.workers.dev"
+  storageWorkerUrl: "https://science-du.abdo-eid197lk.workers.dev/"
 };
 
 const firebaseConfig = {
