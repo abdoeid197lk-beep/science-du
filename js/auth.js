@@ -1,4 +1,3 @@
-// js/auth.js
 import { auth, db, googleProvider, PROGRAMS_LIST } from "./firebase-config.js";
 import {
   signInWithEmailAndPassword,
@@ -11,6 +10,7 @@ import {
   doc,
   getDoc,
   setDoc,
+  updateDoc,
   serverTimestamp
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
@@ -46,7 +46,6 @@ export function initAuthHandlers(onUserReady, showToast) {
     tabLoginBtn.className = "btn btn-outline";
   };
 
-  // تسجيل الدخول بالبريد
   loginForm.onsubmit = async (e) => {
     e.preventDefault();
     const email = document.getElementById("loginEmail").value.trim();
@@ -58,7 +57,6 @@ export function initAuthHandlers(onUserReady, showToast) {
     }
   };
 
-  // إنشاء حساب جديد
   registerForm.onsubmit = async (e) => {
     e.preventDefault();
     const name = document.getElementById("regName").value.trim();
@@ -78,7 +76,6 @@ export function initAuthHandlers(onUserReady, showToast) {
     }
   };
 
-  // تسجيل الدخول بجوجل
   document.getElementById("googleLoginBtn").onclick = async () => {
     try {
       await signInWithPopup(auth, googleProvider);
@@ -87,7 +84,7 @@ export function initAuthHandlers(onUserReady, showToast) {
     }
   };
 
-  // إكمال بيانات Google لأول مرة
+  // إجبار استكمال البيانات الأكاديمية عند الدخول لأول مرة أو وجود بيانات ناقصة
   document.getElementById("completeProfileForm").onsubmit = async (e) => {
     e.preventDefault();
     const user = auth.currentUser;
@@ -110,10 +107,8 @@ export function initAuthHandlers(onUserReady, showToast) {
     await loadUserProfileAndStart(user, onUserReady);
   };
 
-  // تسجيل الخروج
   document.getElementById("logoutBtn").onclick = () => signOut(auth);
 
-  // مراقبة حالة الدخول
   onAuthStateChanged(auth, async (user) => {
     if (!user) {
       document.getElementById("authSection").classList.remove("hidden");
@@ -126,9 +121,17 @@ export function initAuthHandlers(onUserReady, showToast) {
     document.getElementById("authSection").classList.add("hidden");
     document.getElementById("logoutBtn").classList.remove("hidden");
 
-    const userSnap = await getDoc(doc(db, "users", user.uid));
-    if (!userSnap.exists()) {
-      document.getElementById("cpName").value = user.displayName || "";
+    const [userSnap, roleSnap] = await Promise.all([
+      getDoc(doc(db, "users", user.uid)),
+      getDoc(doc(db, "userRoles", user.uid))
+    ]);
+
+    const pData = userSnap.exists() ? userSnap.data() : null;
+    const isIncomplete = !pData || !pData.programId || !pData.level || !pData.group || !roleSnap.exists();
+
+    if (isIncomplete) {
+      document.getElementById("appShell").classList.add("hidden");
+      document.getElementById("cpName").value = (pData && pData.name) || user.displayName || "";
       document.getElementById("completeProfileSection").classList.remove("hidden");
       return;
     }
@@ -149,7 +152,7 @@ async function createInitialUserDocs(uid, data) {
     gpa: 0,
     savedGrades: [],
     createdAt: serverTimestamp()
-  });
+  }, { merge: true });
 
   await setDoc(doc(db, "userRoles", uid), {
     role: data.role,
@@ -158,7 +161,32 @@ async function createInitialUserDocs(uid, data) {
     email: data.email,
     programId: data.programId,
     updatedAt: serverTimestamp()
+  }, { merge: true });
+}
+
+export async function updateUserProfileData(uid, currentRoleData, updates) {
+  await updateDoc(doc(db, "users", uid), {
+    name: updates.name,
+    programId: updates.programId,
+    level: Number(updates.level),
+    group: updates.group,
+    updatedAt: serverTimestamp()
   });
+
+  const roleChanged = updates.role && updates.role !== currentRoleData.role;
+  const newStatus = roleChanged
+    ? (updates.role === "student" ? "active" : "pending")
+    : currentRoleData.status;
+
+  await updateDoc(doc(db, "userRoles", uid), {
+    name: updates.name,
+    programId: updates.programId,
+    role: updates.role || currentRoleData.role,
+    status: newStatus,
+    updatedAt: serverTimestamp()
+  });
+
+  return { role: updates.role || currentRoleData.role, status: newStatus };
 }
 
 async function loadUserProfileAndStart(user, onUserReady) {
