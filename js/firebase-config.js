@@ -6,7 +6,8 @@ import { getFirestore } from "https://www.gstatic.com/firebasejs/10.12.2/firebas
 export const APP_CONFIG = {
   appName: "منصة علوم دمياط",
   appShortName: "Science DU",
-  oneSignalAppId: "335cd8b5-7ebc-4946-9a30-2c5d737d7d77"
+  oneSignalAppId: "335cd8b5-7ebc-4946-9a30-2c5d737d7d77",
+  storageWorkerUrl: "https://science-du-files.abdo-eid197lk.workers.dev"
 };
 
 const firebaseConfig = {
