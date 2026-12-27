@@ -1,26 +1,40 @@
-// js/gpa.js
 import { db, ACADEMIC_RULES, PROGRAMS_LIST } from "./firebase-config.js";
-import { doc, updateDoc } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { doc, updateDoc, collection, query, where, getDocs } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
 let gradeRows = [];
 
-export function initGpaCalculator(userCtx, showToast) {
+export async function initGpaCalculator(userCtx, showToast) {
   const { uid, profile } = userCtx;
-  gradeRows = Array.isArray(profile.savedGrades) && profile.savedGrades.length
-    ? [...profile.savedGrades]
-    : [{ code: "", name: "", credits: 3, grade: "B+", passedFinal30: true }];
+
+  if (Array.isArray(profile.savedGrades) && profile.savedGrades.length) {
+    gradeRows = [...profile.savedGrades];
+  } else {
+    gradeRows = await fetchDepartmentCoursesAsEmptyRows(profile);
+  }
 
   renderGpaRows();
-  recalculateGpa(profile);
+  recalculateGpa();
+
+  document.getElementById("loadDeptCoursesGpaBtn").onclick = async () => {
+    const fresh = await fetchDepartmentCoursesAsEmptyRows(profile);
+    if (!fresh.length) {
+      showToast("لا توجد مقررات مسجلة لشعبتك ومستواك في قاعدة البيانات بعد");
+      return;
+    }
+    gradeRows = fresh;
+    renderGpaRows();
+    recalculateGpa();
+    showToast("تم تحميل مقررات شعبتك مصفّرة — اختر تقديراتك الآن");
+  };
 
   document.getElementById("addGpaRowBtn").onclick = () => {
-    gradeRows.push({ code: "", name: "", credits: 3, grade: "B", passedFinal30: true });
+    gradeRows.push({ code: "", name: "", credits: 3, grade: "", passedFinal30: true });
     renderGpaRows();
-    recalculateGpa(profile);
+    recalculateGpa();
   };
 
   document.getElementById("saveGpaBtn").onclick = async () => {
-    const stats = recalculateGpa(profile);
+    const stats = recalculateGpa();
     try {
       await updateDoc(doc(db, "users", uid), {
         savedGrades: gradeRows,
@@ -37,16 +51,44 @@ export function initGpaCalculator(userCtx, showToast) {
   };
 }
 
+async function fetchDepartmentCoursesAsEmptyRows(profile) {
+  try {
+    const q = query(
+      collection(db, "courses"),
+      where("programId", "in", [profile.programId, "all"]),
+      where("level", "==", Number(profile.level))
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) {
+      return [{ code: "", name: "", credits: 3, grade: "", passedFinal30: true }];
+    }
+    return snap.docs.map((d) => {
+      const c = d.data();
+      return {
+        code: c.code || "",
+        name: c.name || "",
+        credits: Number(c.credits) || 3,
+        grade: "", // مصفرة لحين اختيار الطالب لتقديره
+        passedFinal30: true
+      };
+    });
+  } catch (err) {
+    return [{ code: "", name: "", credits: 3, grade: "", passedFinal30: true }];
+  }
+}
+
 function renderGpaRows() {
   const container = document.getElementById("gpaRowsContainer");
-  const gradeOptions = ACADEMIC_RULES.grades.map(
-    (g) => `<option value="${g.symbol}">${g.symbol} (${g.points.toFixed(2)})</option>`
-  ).join("") + `<option value="P">P (ناجح بدون نقاط - حقوق إنسان)</option>`;
+  const baseOptions = `<option value="">-- اختر التقدير --</option>` +
+    ACADEMIC_RULES.grades.map(
+      (g) => `<option value="${g.symbol}">${g.symbol} (${g.points.toFixed(2)}) - ${g.label}</option>`
+    ).join("") +
+    `<option value="P">P (ناجح بدون نقاط)</option>`;
 
   container.innerHTML = gradeRows.map((row, idx) => `
     <div class="card" style="padding:10px; margin-bottom:8px; background:var(--bg);">
       <div class="grid-2" style="gap:8px;">
-        <input type="text" placeholder="كود المقرر (مثال: 101 ر)" value="${row.code || ""}" data-idx="${idx}" data-field="code" class="gpa-input" />
+        <input type="text" placeholder="كود المقرر" value="${row.code || ""}" data-idx="${idx}" data-field="code" class="gpa-input" />
         <input type="text" placeholder="اسم المقرر" value="${row.name || ""}" data-idx="${idx}" data-field="name" class="gpa-input" />
       </div>
       <div style="display:flex; gap:8px; margin-top:8px; align-items:center; flex-wrap:wrap;">
@@ -56,8 +98,8 @@ function renderGpaRows() {
           <option value="3" ${Number(row.credits) === 3 ? "selected" : ""}>3 ساعات</option>
           <option value="4" ${Number(row.credits) === 4 ? "selected" : ""}>4 ساعات</option>
         </select>
-        <select data-idx="${idx}" data-field="grade" class="gpa-input" style="width:145px;">
-          ${gradeOptions.replace(`value="${row.grade}"`, `value="${row.grade}" selected`)}
+        <select data-idx="${idx}" data-field="grade" class="gpa-input" style="width:165px;">
+          ${baseOptions.replace(`value="${row.grade || ""}"`, `value="${row.grade || ""}" selected`)}
         </select>
         <label style="font-size:0.78rem; display:flex; align-items:center; gap:4px; cursor:pointer;">
           <input type="checkbox" data-idx="${idx}" data-field="passedFinal30" class="gpa-check" ${row.passedFinal30 !== false ? "checked" : ""} style="width:auto;" />
@@ -96,9 +138,9 @@ function renderGpaRows() {
 }
 
 export function recalculateGpa() {
-  // معالجة قاعدة الإعادة: إذا تكرر نفس كود المقرر، تُحتسب المحاولة الأحدث فقط
   const latestCoursesMap = new Map();
   gradeRows.forEach((row, index) => {
+    if (!row.grade) return; // تجاهل المواد اللي لسه ما اتخترش ليها تقدير
     const key = (row.code || row.name || `row_${index}`).trim().toUpperCase();
     latestCoursesMap.set(key, row);
   });
@@ -133,7 +175,6 @@ export function recalculateGpa() {
   document.getElementById("gpaResultVal").textContent = cgpa.toFixed(2);
   document.getElementById("earnedHoursVal").textContent = `${earnedHours} ساعة`;
 
-  // نصيحة حدود التسجيل وفق اللائحة
   const limits = ACADEMIC_RULES.registrationLimits;
   let advice = `الحد المسموح للتسجيل: ${limits.normalMinHours} إلى ${limits.normalMaxHours} ساعة`;
   if (gpaHours > 0 && cgpa < limits.probationGpa) {
@@ -143,7 +184,6 @@ export function recalculateGpa() {
   }
   document.getElementById("regLimitAdvice").textContent = advice;
 
-  // مؤشر مرتبة الشرف
   const honorEl = document.getElementById("gpaHonorBadge");
   if (gpaHours > 0 && cgpa >= ACADEMIC_RULES.honorsRequirements.minCgpa && !hasAnyFailure) {
     honorEl.innerHTML = `<span class="badge badge-success">🏅 مؤهل لمرتبة الشرف</span>`;
