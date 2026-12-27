@@ -1,6 +1,5 @@
-// js/app.js
 import { db, APP_CONFIG, PROGRAMS_LIST } from "./firebase-config.js";
-import { initAuthHandlers } from "./auth.js";
+import { initAuthHandlers, updateUserProfileData } from "./auth.js";
 import { loadSchedules, renderScheduleList, addScheduleEntry } from "./schedule.js";
 import { initGpaCalculator, updateHomeProgress } from "./gpa.js";
 import {
@@ -20,12 +19,11 @@ let currentUserCtx = null;
 let cachedSchedules = [];
 let selectedCourseId = null;
 
-// تسجيل Service Worker
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
 
-// الوضع الليلي (Dark Mode)
+// الوضع الليلي
 const themeBtn = document.getElementById("themeToggleBtn");
 if (localStorage.getItem("theme") === "dark") {
   document.documentElement.setAttribute("data-theme", "dark");
@@ -45,7 +43,46 @@ function showToast(msg) {
   setTimeout(() => box.classList.add("hidden"), 3500);
 }
 
-// التنقل بين التبويبات السفلية
+// ضغط الصور تلقائياً قبل الرفع لتقليل الحجم والحفاظ على الجودة
+async function compressFileBeforeUpload(file) {
+  if (!file.type.startsWith("image/") || file.size < 400 * 1024) {
+    return file;
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const maxDim = 1600;
+      let { width, height } = img;
+      if (width > maxDim || height > maxDim) {
+        if (width > height) {
+          height = Math.round((height * maxDim) / width);
+          width = maxDim;
+        } else {
+          width = Math.round((width * maxDim) / height);
+          height = maxDim;
+        }
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 0, 0, width, height);
+      canvas.toBlob((blob) => {
+        if (blob && blob.size < file.size) {
+          const newName = file.name.replace(/\.[^.]+$/, ".jpg");
+          resolve(new File([blob], newName, { type: "image/jpeg" }));
+        } else {
+          resolve(file);
+        }
+      }, "image/jpeg", 0.78);
+    };
+    img.onerror = () => resolve(file);
+    img.src = url;
+  });
+}
+
 document.querySelectorAll(".nav-item").forEach((btn) => {
   btn.onclick = () => {
     document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
@@ -56,17 +93,14 @@ document.querySelectorAll(".nav-item").forEach((btn) => {
   };
 });
 
-// بدء التطبيق بعد تسجيل الدخول
-initAuthHandlers(async (userCtx) => {
-  currentUserCtx = userCtx;
-  const { profile, roleData } = userCtx;
+function renderUserHeaderUI() {
+  const { profile, roleData } = currentUserCtx;
   const prog = PROGRAMS_LIST.find((p) => p.id === profile.programId) || { name: "العلوم", requiredHours: 134 };
 
   document.getElementById("welcomeUserName").textContent = `أهلاً، ${profile.name}`;
   document.getElementById("userAcademicMeta").textContent = `${prog.name} • المستوى ${profile.level} • مجموعة ${profile.group}`;
   updateHomeProgress(profile);
 
-  // التحقق من الصلاحيات
   const isStaff = roleData.status === "active" && ["leader", "doctor", "ta", "admin", "owner"].includes(roleData.role);
   const isAdmin = roleData.status === "active" && ["admin", "owner"].includes(roleData.role);
 
@@ -82,15 +116,20 @@ initAuthHandlers(async (userCtx) => {
 
   document.querySelectorAll(".staff-only").forEach((el) => el.classList.toggle("hidden", !isStaff));
   document.getElementById("adminNavBtn").classList.toggle("hidden", !isAdmin);
+  return { isAdmin };
+}
 
-  // تحميل البيانات
+initAuthHandlers(async (userCtx) => {
+  currentUserCtx = userCtx;
+  const { isAdmin } = renderUserHeaderUI();
+
   await Promise.all([
     loadAnnouncements(),
     loadCourses(),
     refreshSchedules()
   ]);
 
-  initGpaCalculator(userCtx, showToast);
+  await initGpaCalculator(userCtx, showToast);
   if (isAdmin) await loadPendingRoles();
   setupModals();
 }, showToast);
@@ -101,7 +140,6 @@ async function refreshSchedules() {
   document.getElementById("scheduleGroupFilter").oninput = () => renderScheduleList(cachedSchedules, currentUserCtx.profile.group);
 }
 
-// التبليغات
 async function loadAnnouncements() {
   const list = document.getElementById("announcementsList");
   const q = query(collection(db, "announcements"), orderBy("createdAt", "desc"), limit(10));
@@ -125,7 +163,6 @@ async function loadAnnouncements() {
   }).join("");
 }
 
-// المقررات والمحتوى
 async function loadCourses() {
   const { profile } = currentUserCtx;
   const list = document.getElementById("coursesList");
@@ -166,13 +203,18 @@ window.openCourse = async (courseId, title) => {
   }
   matList.innerHTML = snap.docs.map((d) => {
     const m = d.data();
+    const downloadUrl = m.fileId
+      ? `${APP_CONFIG.storageWorkerUrl}/download?fileId=${encodeURIComponent(m.fileId)}&name=${encodeURIComponent(m.fileName || m.title)}`
+      : m.url;
+
     return `
       <div style="display:flex; justify-content:space-between; align-items:center; padding:10px; border-bottom:1px solid var(--border); gap:8px;">
         <div>
           <span class="badge badge-warning">${m.category || "محاضرة"}</span>
           <strong style="margin-right:6px;">${m.title}</strong>
+          ${m.fileSize ? `<small style="color:var(--text-muted); display:block;">الحجم: ${(m.fileSize / (1024 * 1024)).toFixed(2)} MB</small>` : ""}
         </div>
-        <a href="${m.url}" target="_blank" rel="noopener" class="btn btn-primary btn-sm">فتح الرابط ↗</a>
+        <a href="${downloadUrl}" target="_blank" rel="noopener" class="btn btn-primary btn-sm">📥 تحميل / عرض</a>
       </div>
     `;
   }).join("");
@@ -182,7 +224,6 @@ document.getElementById("closeCourseDetailsBtn").onclick = () => {
   document.getElementById("courseDetailsCard").classList.add("hidden");
 };
 
-// لوحة الأدمن لتفعيل الليدرز والدكاترة
 async function loadPendingRoles() {
   const container = document.getElementById("pendingRolesList");
   const q = query(collection(db, "userRoles"), where("status", "==", "pending"));
@@ -214,7 +255,6 @@ window.approveRole = async (uid, newStatus) => {
   await loadPendingRoles();
 };
 
-// تفعيل إشعارات OneSignal
 document.getElementById("enableNotifBtn").onclick = () => {
   window.OneSignalDeferred = window.OneSignalDeferred || [];
   OneSignalDeferred.push(async function (OneSignal) {
@@ -232,12 +272,66 @@ document.getElementById("enableNotifBtn").onclick = () => {
   });
 };
 
-// إدارة نوافذ الإضافة (Modals)
 function setupModals() {
   const backdrop = document.getElementById("modalBackdrop");
   const titleEl = document.getElementById("modalTitle");
   const bodyEl = document.getElementById("modalBody");
   document.getElementById("closeModalBtn").onclick = () => backdrop.classList.add("hidden");
+
+  // 0. تعديل بيانات البروفايل
+  document.getElementById("openEditProfileBtn").onclick = () => {
+    const { profile, roleData } = currentUserCtx;
+    const progOptions = PROGRAMS_LIST.map(
+      (p) => `<option value="${p.id}" ${p.id === profile.programId ? "selected" : ""}>${p.name}</option>`
+    ).join("");
+
+    titleEl.textContent = "تعديل البيانات الأكاديمية";
+    bodyEl.innerHTML = `
+      <form id="mEditProfileForm">
+        <div class="form-group"><label>الاسم بالكامل</label><input id="epName" value="${profile.name || ""}" required /></div>
+        <div class="form-group"><label>الصفة الأكاديمية</label>
+          <select id="epRole">
+            <option value="student" ${roleData.role === "student" ? "selected" : ""}>طالب</option>
+            <option value="leader" ${roleData.role === "leader" ? "selected" : ""}>ليدر دفعة / شعبة</option>
+            <option value="ta" ${roleData.role === "ta" ? "selected" : ""}>معيد</option>
+            <option value="doctor" ${roleData.role === "doctor" ? "selected" : ""}>عضو هيئة تدريس / دكتور</option>
+          </select>
+        </div>
+        <div class="form-group"><label>البرنامج / الشعبة</label><select id="epProgram">${progOptions}</select></div>
+        <div class="grid-2">
+          <div class="form-group"><label>المستوى</label>
+            <select id="epLevel">
+              <option value="1" ${Number(profile.level) === 1 ? "selected" : ""}>المستوى الأول</option>
+              <option value="2" ${Number(profile.level) === 2 ? "selected" : ""}>المستوى الثاني</option>
+              <option value="3" ${Number(profile.level) === 3 ? "selected" : ""}>المستوى الثالث</option>
+              <option value="4" ${Number(profile.level) === 4 ? "selected" : ""}>المستوى الرابع</option>
+            </select>
+          </div>
+          <div class="form-group"><label>المجموعة / السكشن</label><input id="epGroup" value="${profile.group || "G1"}" required /></div>
+        </div>
+        <button class="btn btn-primary" style="width:100%;">حفظ التعديلات</button>
+      </form>
+    `;
+    backdrop.classList.remove("hidden");
+    document.getElementById("mEditProfileForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const updates = {
+        name: document.getElementById("epName").value.trim(),
+        role: document.getElementById("epRole").value,
+        programId: document.getElementById("epProgram").value,
+        level: Number(document.getElementById("epLevel").value),
+        group: document.getElementById("epGroup").value.trim() || "G1"
+      };
+      const newRoleState = await updateUserProfileData(currentUserCtx.uid, currentUserCtx.roleData, updates);
+      currentUserCtx.profile = { ...currentUserCtx.profile, ...updates };
+      currentUserCtx.roleData = { ...currentUserCtx.roleData, ...newRoleState };
+
+      renderUserHeaderUI();
+      backdrop.classList.add("hidden");
+      showToast("تم تحديث بياناتك الأكاديمية بنجاح!");
+      await Promise.all([loadCourses(), refreshSchedules(), initGpaCalculator(currentUserCtx, showToast)]);
+    };
+  };
 
   // 1. إضافة تبليغ
   document.getElementById("openAddAnnBtn").onclick = () => {
@@ -296,35 +390,85 @@ function setupModals() {
     };
   };
 
-  // 3. إضافة رابط محتوى لمقرر
+  // 3. رفع ملف مباشر من الجهاز (مع ضغط وتخزين على تليجرام)
   document.getElementById("openAddMaterialBtn").onclick = () => {
-    titleEl.textContent = "إضافة محاضرة / ملف (رابط موثوق)";
+    titleEl.textContent = "رفع ملف / محاضرة من الجهاز";
     bodyEl.innerHTML = `
       <form id="mMatForm">
         <div class="form-group"><label>التصنيف</label>
-          <select id="mMatCat"><option value="محاضرة">محاضرة</option><option value="سكشن">سكشن / عملي</option><option value="ملخص">ملخص / شيت</option><option value="امتحان سابق">امتحان سابق</option></select>
+          <select id="mMatCat">
+            <option value="محاضرة">محاضرة</option>
+            <option value="سكشن">سكشن / عملي</option>
+            <option value="ملخص">ملخص / شيت</option>
+            <option value="امتحان سابق">امتحان سابق</option>
+          </select>
         </div>
-        <div class="form-group"><label>عنوان الملف</label><input id="mMatTitle" required placeholder="مثال: المحاضرة الأولى PDF" /></div>
-        <div class="form-group"><label>الرابط (Google Drive / YouTube / Telegram / OneDrive)</label><input type="url" id="mMatUrl" required placeholder="https://drive.google.com/..." /></div>
-        <button class="btn btn-success" style="width:100%;">إضافة الرابط</button>
+        <div class="form-group"><label>عنوان المحاضرة أو الملف</label><input id="mMatTitle" required placeholder="مثال: المحاضرة الأولى - ميكانيكا" /></div>
+        <div class="form-group">
+          <label>اختر الملف من جهازك (PDF / صور / Word / PowerPoint)</label>
+          <input type="file" id="mMatFile" required accept=".pdf,.doc,.docx,.ppt,.pptx,.jpg,.jpeg,.png,.webp,.zip" />
+          <small style="color:var(--text-muted); display:block; margin-top:4px;">يتم ضغط الملف تلقائياً وتخزينه سحابياً (الحد الأقصى 20MB)</small>
+        </div>
+        <div id="uploadStatusBox" class="hidden" style="margin-bottom:10px; font-size:0.85rem; color:var(--primary); font-weight:bold;">
+          ⏳ جاري ضغط ورفع الملف، يرجى الانتظار...
+        </div>
+        <button type="submit" id="mMatSubmitBtn" class="btn btn-success" style="width:100%;">📤 رفع وحفظ في المقرر</button>
       </form>
     `;
     backdrop.classList.remove("hidden");
     document.getElementById("mMatForm").onsubmit = async (e) => {
       e.preventDefault();
+      const fileInput = document.getElementById("mMatFile");
+      const rawFile = fileInput.files[0];
+      if (!rawFile) return;
+
+      const submitBtn = document.getElementById("mMatSubmitBtn");
+      const statusBox = document.getElementById("uploadStatusBox");
+      submitBtn.disabled = true;
+      statusBox.classList.remove("hidden");
+
       try {
+        const compressedFile = await compressFileBeforeUpload(rawFile);
+        if (compressedFile.size > 20 * 1024 * 1024) {
+          throw new Error("حجم الملف بعد الضغط يتجاوز 20 ميجابايت");
+        }
+
+        const title = document.getElementById("mMatTitle").value.trim();
+        const category = document.getElementById("mMatCat").value;
+        const courseTitle = document.getElementById("selectedCourseTitle").textContent;
+
+        const formData = new FormData();
+        formData.append("file", compressedFile, compressedFile.name);
+        formData.append("caption", `📚 ${courseTitle}\n📌 ${category}: ${title}\n👤 بواسطة: ${currentUserCtx.profile.name}`);
+
+        const uploadRes = await fetch(`${APP_CONFIG.storageWorkerUrl}/upload`, {
+          method: "POST",
+          body: formData
+        });
+        const uploadData = await uploadRes.json();
+
+        if (!uploadData.ok) {
+          throw new Error(uploadData.error || "فشل رفع الملف");
+        }
+
         await addDoc(collection(db, "materials"), {
           courseId: selectedCourseId,
-          category: document.getElementById("mMatCat").value,
-          title: document.getElementById("mMatTitle").value.trim(),
-          url: document.getElementById("mMatUrl").value.trim(),
+          category,
+          title,
+          fileId: uploadData.fileId,
+          fileName: uploadData.fileName,
+          fileSize: uploadData.fileSize,
+          uploadedBy: currentUserCtx.profile.name,
           createdAt: serverTimestamp()
         });
+
         backdrop.classList.add("hidden");
-        showToast("تمت إضافة المحتوى بنجاح!");
-        window.openCourse(selectedCourseId, document.getElementById("selectedCourseTitle").textContent);
+        showToast("تم ضغط ورفع الملف بنجاح!");
+        window.openCourse(selectedCourseId, courseTitle);
       } catch (err) {
-        showToast("تأكد أن الرابط من Google Drive أو YouTube أو Telegram أو OneDrive");
+        showToast("خطأ: " + err.message);
+        submitBtn.disabled = false;
+        statusBox.classList.add("hidden");
       }
     };
   };
